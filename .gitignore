@@ -1,0 +1,21 @@
+# Secrets / machine-local
+local.properties
+keystore.properties
+*.keystore
+*.jks
+
+# Gradle / build output
+.gradle/
+.kotlin/
+build/
+app/build/
+*/build/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
