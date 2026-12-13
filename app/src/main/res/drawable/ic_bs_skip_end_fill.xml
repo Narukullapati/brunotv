@@ -1,0 +1,7 @@
+<!-- Bootstrap Icons (MIT license) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M12.5 4C12.5 3.7239 12.2761 3.5 12 3.5C11.7239 3.5 11.5 3.7239 11.5 4L11.5 7.248L5.233 3.612C4.693 3.3 4 3.678 4 4.308L4 11.692C4 12.322 4.692 12.702 5.233 12.389L11.5 8.753L11.5 12C11.5 12.2761 11.7239 12.5 12 12.5C12.2761 12.5 12.5 12.2761 12.5 12Z" />
+</vector>

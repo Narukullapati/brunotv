@@ -18,11 +18,11 @@ val keystoreProps = Properties().apply {
 }
 
 android {
-    namespace = "com.aarya.hisatv"
+    namespace = "com.bruno.tv"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.aarya.hisatv"
+        applicationId = "com.bruno.tv"
         minSdk = 24
         targetSdk = 34
         versionCode = 1

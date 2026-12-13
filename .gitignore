@@ -19,3 +19,6 @@ app/build/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local toolchain (SDK/JDK/Gradle moved inside repo folder)
+tools/

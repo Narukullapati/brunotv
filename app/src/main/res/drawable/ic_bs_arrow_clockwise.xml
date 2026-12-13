@@ -1,0 +1,9 @@
+<!-- Bootstrap Icons (MIT license) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+        android:pathData="M8 3C5.7804 3.0009 3.827 4.4649 3.2034 6.5951C2.5797 8.7253 3.435 11.0116 5.3037 12.2094C7.1723 13.4073 9.607 13.2298 11.2822 11.7736C12.9573 10.3174 13.472 7.9312 12.546 5.914C12.444 5.6659 12.556 5.3815 12.7998 5.2696C13.0436 5.1576 13.3322 5.258 13.454 5.497C14.5652 7.9178 13.9474 10.7813 11.9369 12.5286C9.9265 14.2759 7.0048 14.4886 4.7625 13.0509C2.5202 11.6132 1.4942 8.8693 2.243 6.3131C2.9919 3.7569 5.3364 2.0005 8 2Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M8 4.466L8 0.534C8 0.437 8.0562 0.3488 8.144 0.3077C8.2318 0.2666 8.3355 0.2799 8.41 0.342L10.77 2.308C10.89 2.408 10.89 2.592 10.77 2.692L8.41 4.658C8.3355 4.7201 8.2318 4.7334 8.144 4.6923C8.0562 4.6512 8 4.563 8 4.466" />
+</vector>
