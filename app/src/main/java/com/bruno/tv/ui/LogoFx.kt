@@ -32,8 +32,6 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
-import android.content.Context
-import android.media.MediaPlayer
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.pow
@@ -104,17 +102,6 @@ internal fun BrunoWordmark(
         Text("BRUNO", fontSize = fontSize, fontWeight = FontWeight.ExtraBold, color = HisaAccent)
         Spacer(Modifier.width(6.dp))
         Text("TV", fontSize = fontSize, fontWeight = FontWeight.Light, color = Color.White)
-    }
-}
-
-/** Soft Rahman-style splash theme (piano + pad); self-releasing. */
-internal fun playLogoFx(ctx: Context, volume: Float = 0.9f) {
-    runCatching {
-        MediaPlayer.create(ctx, com.bruno.tv.R.raw.splash_theme)?.apply {
-            setVolume(volume, volume)
-            setOnCompletionListener { it.release() }
-            start()
-        }
     }
 }
 

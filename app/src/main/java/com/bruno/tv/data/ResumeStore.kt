@@ -32,6 +32,13 @@ object ResumeStore {
         }
     }
 
+    /** Drop the in-memory cache and re-read prefs (after a NAS pull). */
+    fun reload(context: Context) {
+        loaded = false
+        positions.clear(); durations.clear(); titles.clear(); icons.clear(); urls.clear()
+        load(context)
+    }
+
     fun save(
         context: Context, key: String, positionMs: Long, durationMs: Long,
         title: String = "", icon: String = "", url: String = "",
@@ -49,6 +56,7 @@ object ResumeStore {
             .putString("$key:icon", icons[key] ?: "")
             .putString("$key:url", urls[key] ?: "")
             .apply()
+        ProfileSync.resumeChanged()
     }
 
     fun clear(context: Context, key: String) {
@@ -64,5 +72,12 @@ object ResumeStore {
             .remove("$key:icon")
             .remove("$key:url")
             .apply()
+        ProfileSync.resumeChanged()
+    }
+
+    fun clearAll(context: Context) {
+        positions.clear(); durations.clear(); titles.clear(); icons.clear(); urls.clear()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        ProfileSync.resumeChanged()
     }
 }

@@ -1,189 +1,179 @@
 package com.bruno.tv.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.view.Surface
+import android.view.TextureView
+import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.tv.material3.Text
 import kotlinx.coroutines.delay
 
-// Timeline (ms) — letters flip in, flare sweeps, bar expands, brand breathes.
-private const val LOGO_END = 800f
-private const val LETTER_START = 350f
-private const val LETTER_STAGGER = 75f
-private const val LETTER_DUR = 600f
-private const val FLARE_START = 1350f
-private const val FLARE_DUR = 650f
-private const val BAR_START = 1500f
-private const val BAR_DUR = 500f
-private const val TAG_START = 1700f
-private const val TAG_DUR = 500f
-private const val BREATHE_START = 2000f
-private const val TOTAL_MS = 2650f
+// Splash: the studio-intro video (raw/bruno_intro.mp4 — golden film-reel badge
+// against the night sky) plays once fullscreen, holds its last frame briefly,
+// then hands over to Home. Rendered through TextureView (NOT SurfaceView —
+// this TV's compositor won't draw hardware surfaces inside the app window).
+// A "Loading…" card shows while the player prepares; on any failure (or when
+// "animations" is off in Settings) the static intro card shows instead.
+private const val MAX_SPLASH_MS = 5000L
 
-private fun win(t: Float, start: Float, dur: Float) =
-    ((t - start) / dur).coerceIn(0f, 1f)
+// Shared branded pre-roll — plays res/raw/bruno_intro.mp4 once through a
+// TextureView + MediaPlayer (TextureView, not SurfaceView: this TV's
+// compositor won't draw hardware surfaces inside the app window).
+// onEnd fires on completion or decode error.
+@Composable
+internal fun IntroVideo(onEnd: () -> Unit, modifier: Modifier = Modifier) {
+    AndroidView(
+        factory = { ctx ->
+            var player: MediaPlayer? = null
+            TextureView(ctx).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                        runCatching {
+                            player = MediaPlayer().apply {
+                                setSurface(Surface(st))
+                                setDataSource(
+                                    ctx.resources.openRawResourceFd(com.bruno.tv.R.raw.bruno_intro),
+                                )
+                                isLooping = false
+                                setOnPreparedListener { start() }
+                                setOnCompletionListener { post { onEnd() } }
+                                setOnErrorListener { _, _, _ -> post { onEnd() }; true }
+                                prepareAsync()
+                            }
+                        }.onFailure { onEnd() }
+                    }
 
-private fun easeOut(p: Float) = 1f - (1f - p) * (1f - p) * (1f - p)
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
 
-/** Cinematic splash — letters flip in like a movie title, flare sweep, glow. */
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        player?.release()
+                        player = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                }
+            }
+        },
+        modifier = modifier,
+    )
+}
+
 @Composable
 internal fun SplashScreen(onDone: () -> Unit) {
-    val progress = remember { Animatable(0f) }
-    val letterStyle = remember { LogoStyle.entries.random() }
     val animOn = com.bruno.tv.data.UiPrefs.animEnabled
-    val context = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) {
-        android.util.Log.d("BrunoTV", "splash style=$letterStyle animOn=$animOn")
-        if (animOn) playLogoFx(context)          // theme starts as the glow blooms
-        progress.animateTo(
-            1f, tween(if (animOn) TOTAL_MS.toInt() else 700, easing = LinearEasing),
-        )
-        delay(120)
-        onDone()
+    val finished = remember { booleanArrayOf(false) }
+    var ready by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    fun finish() {
+        if (!finished[0]) {
+            finished[0] = true
+            onDone()
+        }
     }
-    // Animation off = every timeline window already complete → static brand.
-    val t = if (animOn) progress.value * TOTAL_MS else TOTAL_MS
-    val density = LocalDensity.current
-    val letters = "BRUNO TV"
-    val flarePx = with(density) { 1600.dp.toPx() }
-    val breathe = win(t, BREATHE_START, TOTAL_MS - BREATHE_START)
-    val brandScale = 1f + 0.035f * breathe            // slow zoom, movie-title breathing
-    val glowP = easeOut(win(t, 250f, 1100f))
 
-    Box(Modifier.fillMaxSize().background(HisaBg)) {
-        // Radial accent glow blooming behind the brand.
-        Box(
-            Modifier
-                .align(Alignment.Center)
-                .size(760.dp)
-                .alpha(0.5f * glowP)
-                .background(
-                    Brush.radialGradient(
-                        listOf(HisaAccent.copy(alpha = 0.55f), Color.Transparent),
-                    )
-                ),
-        )
-        Column(
-            Modifier
-                .align(Alignment.Center)
-                .graphicsLayer { scaleX = brandScale; scaleY = brandScale },
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            val lp = easeOut(win(t, 0f, LOGO_END))
-            Image(
-                painter = androidx.compose.ui.res.painterResource(com.bruno.tv.R.drawable.bruno),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(120.dp)
-                    .graphicsLayer {
-                        scaleX = 0.6f + 0.4f * lp
-                        scaleY = scaleX
-                        alpha = lp
+    // Safety timer — always exits even if the video stalls or errors.
+    LaunchedEffect(Unit) {
+        delay(if (animOn) MAX_SPLASH_MS else 700L)
+        finish()
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (animOn && !failed) {
+            AndroidView(
+                factory = { ctx ->
+                    var player: MediaPlayer? = null
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                runCatching {
+                                    player = MediaPlayer().apply {
+                                        setSurface(Surface(st))
+                                        setDataSource(
+                                            ctx.resources.openRawResourceFd(
+                                                com.bruno.tv.R.raw.bruno_intro,
+                                            ),
+                                        )
+                                        isLooping = false
+                                        setOnPreparedListener {
+                                            ready = true
+                                            start()
+                                        }
+                                        setOnCompletionListener {
+                                            postDelayed({ finish() }, 500)
+                                        }
+                                        setOnErrorListener { _, _, _ ->
+                                            failed = true
+                                            true
+                                        }
+                                        prepareAsync()
+                                    }
+                                }.onFailure { failed = true }
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                player?.release()
+                                player = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        }
                     }
-                    .clip(RoundedCornerShape(30.dp)),
+                },
+                modifier = Modifier.fillMaxSize(),
             )
-            Spacer(Modifier.height(34.dp))
-
-            // Letters flip in one by one — like a film title card.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                letters.forEachIndexed { i, ch ->
-                    if (ch == ' ') {
-                        Spacer(Modifier.width(22.dp))
-                        return@forEachIndexed
+        }
+        if (!animOn || failed) {
+            AndroidView(
+                factory = { ctx ->
+                    ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setImageResource(
+                            if (animOn) com.bruno.tv.R.drawable.bruno_intro
+                            else com.bruno.tv.R.drawable.bruno_intro_first,
+                        )
                     }
-                    val p = easeOut(win(t, LETTER_START + i * LETTER_STAGGER, LETTER_DUR))
-                    Text(
-                        ch.toString(),
-                        fontSize = 84.sp,
-                        fontWeight = if (i < 5) FontWeight.ExtraBold else FontWeight.Light,
-                        color = if (i < 5) HisaAccent else Color.White,
-                        modifier = Modifier.graphicsLayer {
-                            applyLogoStyle(letterStyle, p, density)
-                            // Letters still grow into place under every style.
-                            if (letterStyle != LogoStyle.ZOOM) {
-                                val s = 1.9f - 0.9f * p
-                                scaleX *= s; scaleY *= s
-                            }
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.height(22.dp))
-
-            // Accent bar expands from the center, then a lens-flare streak
-            // sweeps left→right across the brand.
-            Box {
-                val bp = easeOut(win(t, BAR_START, BAR_DUR))
-                Box(
-                    Modifier
-                        .width((360 * bp).dp)
-                        .height(4.dp)
-                        .background(HisaAccent),
-                )
-                val fp = win(t, FLARE_START, FLARE_DUR)
-                if (fp in 0.01f..0.99f) {
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .graphicsLayer {
-                                translationX = -200f + (flarePx * 0.55f) * fp
-                                alpha = if (fp < 0.5f) fp * 2f else (1f - fp) * 2f
-                            }
-                            .width(160.dp)
-                            .height(3.dp)
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        Color.Transparent,
-                                        Color.White.copy(alpha = 0.95f),
-                                        Color.Transparent,
-                                    )
-                                )
-                            ),
-                    )
-                }
-            }
-            Spacer(Modifier.height(26.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.alpha(win(t, TAG_START, TAG_DUR)),
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (animOn && !ready && !failed) {
+            Column(
+                Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                HisaSpinner(20)
-                Spacer(Modifier.width(12.dp))
                 Text(
-                    "Movies  ·  Series  ·  Live TV",
-                    fontSize = 16.sp, color = HisaMuted, letterSpacing = 2.sp,
+                    "BRUNO TV",
+                    color = HisaAccent,
+                    fontSize = 28.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    letterSpacing = 4.sp,
                 )
+                Spacer(Modifier.height(14.dp))
+                Text("Loading…", color = Color.White.copy(alpha = 0.6f), fontSize = 16.sp)
             }
         }
     }

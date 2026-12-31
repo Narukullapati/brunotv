@@ -45,6 +45,29 @@ object ProfileStore {
             .putString("list", profiles.joinToString("\n") { "${it.id}|${it.name}|${it.colorIdx}" })
             .putString("active", activeId.value)
             .apply()
+        runCatching { ProfileSync.indexChanged() }
+    }
+
+    /** Merge a remote profile index (NAS canonical): remote-only profiles are
+     *  added, shared ids take the remote name/color. Returns true when the
+     *  local list changed (caller pushes the merged index back). */
+    fun mergeRemote(remote: List<Profile>): Boolean {
+        var changed = false
+        remote.forEach { r ->
+            val i = profiles.indexOfFirst { it.id == r.id }
+            if (i < 0) {
+                profiles += r
+                changed = true
+            } else if (profiles[i].name != r.name || profiles[i].colorIdx != r.colorIdx) {
+                profiles[i] = profiles[i].copy(name = r.name, colorIdx = r.colorIdx)
+                changed = true
+            }
+        }
+        if (profiles.none { it.id == activeId.value }) {
+            activeId.value = profiles.firstOrNull()?.id
+        }
+        if (changed) persist()
+        return changed || remote.size != profiles.size
     }
 
     fun add(name: String): Profile {
@@ -72,6 +95,7 @@ object ProfileStore {
         profiles.removeAll { it.id == id }
         if (activeId.value == id) activeId.value = profiles.firstOrNull()?.id
         persist()
+        runCatching { ProfileSync.profileRemoved(id) }
     }
 
     fun setActive(id: String) {

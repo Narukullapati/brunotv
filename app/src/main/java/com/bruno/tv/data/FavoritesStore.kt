@@ -41,6 +41,12 @@ object FavoritesStore {
         series = s.mapNotNull(::parseSeries)
     }
 
+    /** Re-read after a NAS pull replaced the prefs contents. */
+    fun reload(context: Context) {
+        loadedFor = null
+        load(context)
+    }
+
     fun items(): List<Any> = vods + series
 
     fun isFav(item: Any): Boolean = when (item) {
@@ -71,6 +77,16 @@ object FavoritesStore {
             .putStringSet("vods", vods.map(::serVod).toSet())
             .putStringSet("series", series.map(::serSeries).toSet())
             .apply()
+        ProfileSync.prefsChanged(file())
+    }
+
+    fun clear(context: Context) {
+        vods = emptyList(); series = emptyList()
+        context.getSharedPreferences(file(), Context.MODE_PRIVATE).edit()
+            .putStringSet("vods", emptySet())
+            .putStringSet("series", emptySet())
+            .apply()
+        ProfileSync.prefsChanged(file())
     }
 
     private fun clean(s: String) = s.replace("\t", " ").replace("\n", " ")

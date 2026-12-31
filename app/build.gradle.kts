@@ -64,6 +64,12 @@ android {
             "String", "TMDB_API_KEY",
             "\"${localProps.getProperty("tmdb.api.key", "")}\"",
         )
+        // Package of the companion overlay app that receives the playback
+        // beacon — set launcher.package in local.properties if rebranded.
+        buildConfigField(
+            "String", "LAUNCHER_PACKAGE",
+            "\"${localProps.getProperty("launcher.package", "com.aarya.tvlauncher")}\"",
+        )
     }
 
     signingConfigs {
@@ -101,6 +107,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 }
 
@@ -123,4 +130,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
     implementation("androidx.media3:media3-common:1.4.1")
+    // Local network shares (SMB/NAS) — browse + stream + subtitle files
+    implementation("com.hierynomus:smbj:0.13.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }

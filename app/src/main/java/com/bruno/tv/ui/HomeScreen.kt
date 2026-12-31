@@ -39,7 +39,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -78,12 +77,12 @@ private fun BrowseTile(
         shape = androidx.tv.material3.CardDefaults.shape(shape = shape),
         colors = androidx.tv.material3.CardDefaults.colors(
             containerColor = HisaTile,
-            focusedContainerColor = HisaAccent,
+            focusedContainerColor = HisaFocus,
         ),
         scale = androidx.tv.material3.CardDefaults.scale(focusedScale = 1.06f),
         border = androidx.tv.material3.CardDefaults.border(
             focusedBorder = androidx.tv.material3.Border(
-                androidx.compose.foundation.BorderStroke(3.dp, Color.White), shape = shape,
+                androidx.compose.foundation.BorderStroke(3.dp, HisaFocus), shape = shape,
             ),
         ),
     ) {
@@ -122,10 +121,10 @@ private fun drawableToImage(d: android.graphics.drawable.Drawable, px: Int = 128
 @Composable
 private fun AppCard(app: TvApp, onClick: () -> Unit) {
     val bmp = remember(app) { drawableToImage(app.icon) }
-    val shape = CircleShape
+    val shape = RoundedCornerShape(10.dp)
     androidx.tv.material3.Card(
         onClick = onClick,
-        modifier = Modifier.size(92.dp),
+        modifier = Modifier.size(118.dp),
         shape = androidx.tv.material3.CardDefaults.shape(shape = shape),
         colors = androidx.tv.material3.CardDefaults.colors(
             containerColor = HisaTile,
@@ -134,19 +133,16 @@ private fun AppCard(app: TvApp, onClick: () -> Unit) {
         scale = androidx.tv.material3.CardDefaults.scale(focusedScale = 1.1f),
         border = androidx.tv.material3.CardDefaults.border(
             focusedBorder = androidx.tv.material3.Border(
-                androidx.compose.foundation.BorderStroke(3.dp, HisaAccent), shape = shape,
+                androidx.compose.foundation.BorderStroke(3.dp, HisaFocus), shape = shape,
             ),
         ),
     ) {
-        Image(
-            bmp, app.label, contentScale = ContentScale.Crop,
-            // Zoomed past the card edges — the circle clip trims the icon's
-            // built-in transparent padding so the art fills the whole thumb.
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f }
-                .clip(shape),
-        )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Image(
+                bmp, app.label, contentScale = ContentScale.Fit,
+                modifier = Modifier.size(76.dp).clip(RoundedCornerShape(16.dp)),
+            )
+        }
     }
 }
 
@@ -189,6 +185,10 @@ internal fun HomeScreen(
     var stage by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableStateOf(0) }
     var showRefresh by remember { mutableStateOf(false) }
+    var showAbout by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
+    var clearFavsConfirm by remember { mutableStateOf(false) }
+    var clearResumeConfirm by remember { mutableStateOf(false) }
     // Re-keys on profile switch too — each profile reads its own catalog cache.
     val profileId = com.bruno.tv.data.ProfileStore.activeId.value
     val rows by produceState<List<Row>>(emptyList(), refreshTick, profileId) {
@@ -219,21 +219,6 @@ internal fun HomeScreen(
             "Update your Xtream account in Settings first",
             android.widget.Toast.LENGTH_LONG,
         ).show()
-    }
-    // Live clock + Wi-Fi level for the header — ticks every 15s.
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    var wifiLvl by remember { mutableStateOf(-1) }
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        val wm = context.applicationContext.getSystemService(
-            android.content.Context.WIFI_SERVICE,
-        ) as? android.net.wifi.WifiManager
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            wifiLvl = wm?.connectionInfo?.rssi?.let {
-                android.net.wifi.WifiManager.calculateSignalLevel(it, 5)
-            } ?: -1
-            kotlinx.coroutines.delay(15_000)
-        }
     }
     // Movies tile grabs initial focus (unless a card is being restored after Back).
     val moviesFr = remember { FocusRequester() }
@@ -293,36 +278,6 @@ internal fun HomeScreen(
                     fontWeight = FontWeight.ExtraBold, color = HisaAccent,
                 )
                 Spacer(Modifier.weight(1f))
-                // Clock + Wi-Fi bars — inside the overscan-safe area.
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (wifiLvl >= 0) {
-                        Row(
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            repeat(4) { i ->
-                                Box(
-                                    Modifier
-                                        .width(3.dp)
-                                        .height((5 + i * 3).dp)
-                                        .clip(RoundedCornerShape(1.dp))
-                                        .background(
-                                            if (i < wifiLvl) HisaAccent
-                                            else Color(0xFF55565E)
-                                        ),
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    Text(
-                        java.text.SimpleDateFormat(
-                            "EEE, MMM d  ·  h:mm a", java.util.Locale.US,
-                        ).format(java.util.Date(nowMs)),
-                        fontSize = 12.sp, color = HisaMuted,
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
                 // Last Xtream sync stamp — sits before the profile avatar.
                 if (!loading && XtreamRepository.lastFetchedMs > 0L) {
                     Text(
@@ -372,21 +327,43 @@ internal fun HomeScreen(
                     colors = ButtonDefaults.colors(
                         containerColor = Color.Black.copy(alpha = 0.6f),
                         contentColor = Color.White,
-                        focusedContainerColor = HisaAccent,
+                        focusedContainerColor = HisaFocus,
                         focusedContentColor = Color.White,
                     ),
                 ) { Text("⟳", fontSize = 24.sp) }
                 Spacer(Modifier.width(10.dp))
-                // Settings gear — opens Bruno TV settings (profiles, account, help).
+                // Settings gear — opens Bruno TV settings (profiles, account).
                 Button(
                     onClick = onSettings,
                     colors = ButtonDefaults.colors(
                         containerColor = Color.Black.copy(alpha = 0.6f),
                         contentColor = Color.White,
-                        focusedContainerColor = HisaAccent,
+                        focusedContainerColor = HisaFocus,
                         focusedContentColor = Color.White,
                     ),
                 ) { Text("⚙", fontSize = 24.sp) }
+                Spacer(Modifier.width(10.dp))
+                // About — app info, credits and version.
+                Button(
+                    onClick = { showAbout = true },
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color.Black.copy(alpha = 0.6f),
+                        contentColor = Color.White,
+                        focusedContainerColor = HisaFocus,
+                        focusedContentColor = Color.White,
+                    ),
+                ) { Text("ⓘ", fontSize = 22.sp) }
+                Spacer(Modifier.width(10.dp))
+                // Help — remote buttons and player-control reference.
+                Button(
+                    onClick = { showHelp = true },
+                    colors = ButtonDefaults.colors(
+                        containerColor = Color.Black.copy(alpha = 0.6f),
+                        contentColor = Color.White,
+                        focusedContainerColor = HisaFocus,
+                        focusedContentColor = Color.White,
+                    ),
+                ) { Text("?", fontSize = 22.sp) }
             }
             // Pinned hero strip — only when something is focused.
             hero?.let { h ->
@@ -455,7 +432,11 @@ internal fun HomeScreen(
                 ) {
                     item {
                         BrowseTile(
-                            "Movies", "66k+ titles", "▦",
+                            "Movies",
+                            XtreamRepository.cachedVod()?.size
+                                ?.let { "${"%.1f".format(it / 1000f)}k+ titles" }
+                                ?: "Catalog",
+                            "▦",
                             modifier = Modifier
                                 .focusRequester(moviesFr)
                                 .alpha(if (accountOk) 1f else 0.35f),
@@ -491,19 +472,45 @@ internal fun HomeScreen(
                             if (accountOk) onNavigate(Screen.Search) else needAccount()
                         }
                     }
+                    item {
+                        BrowseTile(
+                            "NAS", "Shared folder", "⛁",
+                        ) {
+                            onNavigate(Screen.Nas)
+                        }
+                    }
                 }
                 // Favorites — items starred on detail pages.
                 val favs = com.bruno.tv.data.FavoritesStore.items()
                 if (favs.isNotEmpty()) {
-                    Text(
-                        "Favorites", fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold, color = HisaText,
-                        modifier = Modifier.padding(start = 40.dp, top = 14.dp, bottom = 4.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 40.dp, end = 40.dp, top = 14.dp, bottom = 4.dp),
+                    ) {
+                        Text(
+                            "Favorites", fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold, color = HisaText,
+                        )
+                        Text(
+                            "   hold OK on a card to remove",
+                            fontSize = 11.sp, color = HisaMuted,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        ClearAllBtn { clearFavsConfirm = true }
+                    }
                     ProgressiveItemsRow(
                         favs,
                         onClick = { onDetail(it) },
                         onFocused = { hero = heroFor(it) },
+                        onLongClick = {
+                            com.bruno.tv.data.FavoritesStore.toggle(context, it)
+                            android.widget.Toast.makeText(
+                                context, "Removed from favorites",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        },
                     )
                 }
                 // Continue Watching — filtered to the active profile.
@@ -512,11 +519,23 @@ internal fun HomeScreen(
                     .sortedByDescending { it.value }
                     .take(15)
                 if (resumeEntries.isNotEmpty()) {
-                    Text(
-                        "Continue Watching", fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold, color = HisaText,
-                        modifier = Modifier.padding(start = 40.dp, top = 14.dp, bottom = 4.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 40.dp, end = 40.dp, top = 14.dp, bottom = 4.dp),
+                    ) {
+                        Text(
+                            "Continue Watching", fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold, color = HisaText,
+                        )
+                        Text(
+                            "   hold OK on a card to remove",
+                            fontSize = 11.sp, color = HisaMuted,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        ClearAllBtn { clearResumeConfirm = true }
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 40.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -535,6 +554,13 @@ internal fun HomeScreen(
                                     ResumeStore.urls[key]?.let { url ->
                                         onResume(url, key, ResumeStore.titles[key] ?: "")
                                     }
+                                },
+                                onLongClick = {
+                                    ResumeStore.clear(context, key)
+                                    android.widget.Toast.makeText(
+                                        context, "Removed from Continue Watching",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
                                 },
                                 onFocused = {
                                     hero = HeroInfo(
@@ -650,6 +676,27 @@ internal fun HomeScreen(
     if (showRefresh) {
         RefreshDialog(loading = loading, stage = stage) { showRefresh = false }
     }
+    if (showAbout) {
+        AboutDialog(onClose = { showAbout = false })
+    }
+    if (clearFavsConfirm) {
+        ClearAllDialog(
+            "favorites", com.bruno.tv.data.FavoritesStore.items().size,
+            onClear = { com.bruno.tv.data.FavoritesStore.clear(context) },
+        ) { clearFavsConfirm = false }
+    }
+    if (clearResumeConfirm) {
+        ClearAllDialog(
+            "continue watching entries",
+            ResumeStore.positions.count {
+                it.value > 15_000L && com.bruno.tv.data.ProfileStore.matches(it.key)
+            },
+            onClear = { ResumeStore.clearAll(context) },
+        ) { clearResumeConfirm = false }
+    }
+    if (showHelp) {
+        HelpDialog(onClose = { showHelp = false })
+    }
 }
 
 /** Modal for the ⟳ refresh button — progress while syncing, result summary after. */
@@ -691,24 +738,34 @@ private fun RefreshDialog(loading: Boolean, stage: String?, onClose: () -> Unit)
                     fontSize = 12.sp, color = HisaMuted,
                 )
             } else {
-                RefreshInfoRow("Movies", "${XtreamRepository.cachedVod()?.size ?: 0}")
-                RefreshInfoRow("Series", "${XtreamRepository.cachedSeries()?.size ?: 0}")
-                RefreshInfoRow(
-                    "Live channels", "${XtreamRepository.cachedLive()?.size ?: 0}",
-                )
                 val dVod = XtreamRepository.refreshDelta("vod")
                 val dSer = XtreamRepository.refreshDelta("series")
                 val dLive = XtreamRepository.refreshDelta("live")
-                if (dVod != null || dSer != null || dLive != null) {
-                    RefreshInfoRow(
-                        "New this refresh",
-                        "+${dVod?.first ?: 0} movies · +${dSer?.first ?: 0} series · " +
-                            "+${dLive?.first ?: 0} channels",
+                // Header for the per-category breakdown.
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text(
+                        "Category", fontSize = 12.sp, color = HisaMuted,
+                        modifier = Modifier.width(140.dp),
                     )
-                    val removed =
-                        (dVod?.second ?: 0) + (dSer?.second ?: 0) + (dLive?.second ?: 0)
-                    if (removed > 0) RefreshInfoRow("Removed", "$removed items")
+                    Text(
+                        "Total", fontSize = 12.sp, color = HisaMuted,
+                        modifier = Modifier.width(80.dp),
+                    )
+                    Text(
+                        "Added", fontSize = 12.sp, color = HisaMuted,
+                        modifier = Modifier.width(64.dp),
+                    )
+                    Text("Removed", fontSize = 12.sp, color = HisaMuted)
                 }
+                RefreshStatRow(
+                    "Movies", XtreamRepository.cachedVod()?.size ?: 0, dVod,
+                )
+                RefreshStatRow(
+                    "Series", XtreamRepository.cachedSeries()?.size ?: 0, dSer,
+                )
+                RefreshStatRow(
+                    "Live channels", XtreamRepository.cachedLive()?.size ?: 0, dLive,
+                )
                 RefreshInfoRow(
                     "Updated",
                     java.text.SimpleDateFormat(
@@ -723,7 +780,7 @@ private fun RefreshDialog(loading: Boolean, stage: String?, onClose: () -> Unit)
                         colors = ButtonDefaults.colors(
                             containerColor = HisaAccent,
                             contentColor = Color.White,
-                            focusedContainerColor = Color.White,
+                            focusedContainerColor = HisaFocus,
                             focusedContentColor = Color.Black,
                         ),
                     ) { Text("Done", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
@@ -740,6 +797,33 @@ private fun RefreshDialog(loading: Boolean, stage: String?, onClose: () -> Unit)
 }
 
 @Composable
+private fun RefreshStatRow(label: String, total: Int, delta: Pair<Int, Int>?) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label, fontSize = 14.sp, color = HisaMuted,
+            modifier = Modifier.width(140.dp),
+        )
+        Text(
+            "%,d".format(total), fontSize = 14.sp, color = Color.White,
+            fontWeight = FontWeight.SemiBold, modifier = Modifier.width(80.dp),
+        )
+        Text(
+            if (delta == null) "—" else "+${delta.first}", fontSize = 14.sp,
+            color = Color(0xFF31D879), fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(64.dp),
+        )
+        Text(
+            "−${delta?.second ?: 0}", fontSize = 14.sp,
+            color = if ((delta?.second ?: 0) > 0) Color(0xFFFF6B6B) else HisaMuted,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
 private fun RefreshInfoRow(k: String, v: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(k, fontSize = 14.sp, color = HisaMuted, modifier = Modifier.width(150.dp))
@@ -747,3 +831,69 @@ private fun RefreshInfoRow(k: String, v: String) {
     }
 }
 
+
+@Composable
+internal fun ClearAllBtn(onClick: () -> Unit) {
+    androidx.tv.material3.Button(
+        onClick = onClick,
+        colors = androidx.tv.material3.ButtonDefaults.colors(
+            containerColor = HisaTile,
+            contentColor = HisaMuted,
+            focusedContainerColor = HisaFocus,
+            focusedContentColor = Color.White,
+        ),
+    ) { Text("Clear all", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+}
+
+@Composable
+internal fun ClearAllDialog(
+    what: String, count: Int, onClear: () -> Unit, onClose: () -> Unit,
+) {
+    val clearFr = remember { FocusRequester() }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onClose) {
+        Column(
+            Modifier
+                .width(430.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(HisaTile)
+                .padding(26.dp),
+        ) {
+            Text(
+                "Clear $what?", fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold, color = Color.White,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "$count item" + (if (count == 1) "" else "s") + " will be removed.",
+                fontSize = 14.sp, color = HisaMuted,
+            )
+            Spacer(Modifier.height(18.dp))
+            Row {
+                androidx.tv.material3.Button(
+                    onClick = onClose,
+                    colors = androidx.tv.material3.ButtonDefaults.colors(
+                        containerColor = Color.White.copy(alpha = 0.14f),
+                        contentColor = Color.White,
+                        focusedContainerColor = HisaFocus,
+                        focusedContentColor = Color.White,
+                    ),
+                ) { Text("Keep", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+                Spacer(Modifier.width(12.dp))
+                androidx.tv.material3.Button(
+                    onClick = { onClear(); onClose() },
+                    modifier = Modifier.focusRequester(clearFr),
+                    colors = androidx.tv.material3.ButtonDefaults.colors(
+                        containerColor = HisaAccent,
+                        contentColor = Color.White,
+                        focusedContainerColor = HisaFocus,
+                        focusedContentColor = Color.White,
+                    ),
+                ) { Text("Clear all", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(150)
+        runCatching { clearFr.requestFocus() }
+    }
+}

@@ -3,6 +3,8 @@ package com.bruno.tv.ui
 import android.app.Activity
 import android.net.Uri
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -64,18 +66,22 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.bruno.tv.data.MixedDataSource
+import com.bruno.tv.data.NasStore
 import com.bruno.tv.data.ResumeStore
 import com.bruno.tv.data.SubtitleRepository
 import kotlinx.coroutines.Dispatchers
@@ -93,39 +99,82 @@ internal fun PlayerScreen(
     val context = LocalContext.current
     ResumeStore.load(context)
 
-    // Fetch the matching .srt up front so we can attach it to the MediaItem.
-    val srtFile by produceState<File?>(null, subtitleQuery) {
-        if (subtitleQuery.isBlank() || !SubtitleRepository.configured()) return@produceState
-        val link = SubtitleRepository.findSubtitleUrl(subtitleQuery)
-        if (link != null) {
-            val f = File(context.filesDir, "subs/${resumeKey.hashCode()}.srt")
-            if (SubtitleRepository.downloadSrt(link, f)) value = f
+    // Local subtitle for this item: a file cached under its stream key, or
+    // a user-dropped file in Android/data/com.bruno.tv/files/(subs/) whose
+    // name matches the title (.srt/.vtt/.ass/.ssa/.sub). No network needed.
+    fun findLocalSub(): File? {
+        val dirs = listOfNotNull(
+            File(context.filesDir, "subs"),
+            context.getExternalFilesDir("subs"),
+            context.getExternalFilesDir(null),
+        )
+        val exts = setOf("srt", "vtt", "ass", "ssa", "sub")
+        fun norm(s: String) = s.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+        val want = norm(subtitleQuery.ifBlank { title })
+        val key = resumeKey.hashCode().toString()
+        for (dir in dirs) {
+            dir.listFiles()?.firstOrNull { f ->
+                f.isFile && f.length() > 0 &&
+                    f.extension.lowercase() in exts && f.nameWithoutExtension == key
+            }?.let { return it }
         }
+        if (want.isEmpty()) return null
+        for (dir in dirs) {
+            dir.listFiles()?.firstOrNull { f ->
+                f.isFile && f.length() > 0 && f.extension.lowercase() in exts &&
+                    norm(f.nameWithoutExtension).let { n ->
+                        n.isNotEmpty() && (want.contains(n) || n.contains(want))
+                    }
+            }?.let { return it }
+        }
+        return null
+    }
+
+    // Subtitle priority: local file → (toggle ON → OpenSubtitles auto-fetch)
+    // → embedded stream subs via autoShowText. Downloads never happen on
+    // their own — the toggle is default OFF and manual CC picks stay manual.
+    var autoSubs by remember { mutableStateOf(com.bruno.tv.data.UiPrefs.autoSubsEnabled) }
+    val srtFile by produceState<File?>(null, autoSubs) {
+        findLocalSub()?.let { value = it; return@produceState }
+        // NAS share's subs folder — a file whose name matches this title.
+        if (NasStore.configured()) {
+            val hit = withContext(Dispatchers.IO) {
+                NasStore.findSub(subtitleQuery.ifBlank { title })
+            }
+            if (hit != null) {
+                val f = File(context.filesDir, "subs/${resumeKey.hashCode()}.srt")
+                if (withContext(Dispatchers.IO) { NasStore.copyToLocal(hit, f) }) {
+                    value = f
+                }
+                return@produceState
+            }
+        }
+        if (!autoSubs || subtitleQuery.isBlank() || !SubtitleRepository.configured()) {
+            return@produceState
+        }
+        val f = File(context.filesDir, "subs/${resumeKey.hashCode()}.srt")
+        val link = SubtitleRepository.findSubtitleUrl(subtitleQuery)
+        if (link != null && SubtitleRepository.downloadSrt(link, f)) value = f
     }
 
     val player = remember {
-        ExoPlayer.Builder(context).setSeekBackIncrementMs(10_000)
-            .setSeekForwardIncrementMs(10_000).build()
+        ExoPlayer.Builder(context).setSeekBackIncrementMs(SEEK_STEP_MS)
+            .setSeekForwardIncrementMs(SEEK_STEP_MS)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(MixedDataSource.Factory(context))
+            )
+            .build()
     }
+    val introAnim = com.bruno.tv.data.UiPrefs.animEnabled
 
-    LaunchedEffect(player, srtFile) {
-        val item = MediaItem.Builder().setUri(url).apply {
-            srtFile?.let {
-                setSubtitleConfigurations(
-                    listOf(
-                        MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(it))
-                            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
-                            .setLanguage("en")
-                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                            .build()
-                    )
-                )
-            }
-        }.build()
+    LaunchedEffect(player) {
+        val item = MediaItem.Builder().setUri(url).build()
         player.setMediaItem(item)
         player.prepare()
         ResumeStore.positions[resumeKey]?.takeIf { it > 15_000L }?.let { player.seekTo(it) }
-        player.playWhenReady = true
+        // Intro card plays first — hold playback paused (still buffers) until
+        // the intro ends or is skipped, so stream audio doesn't bleed through.
+        player.playWhenReady = !introAnim
     }
 
     // ---- control state ----
@@ -140,8 +189,11 @@ internal fun PlayerScreen(
     var muted by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var subDialog by remember { mutableStateOf(false) }
+    var nasPick by remember { mutableStateOf(false) }   // NAS subtitle browser open
+    var subsOff by remember { mutableStateOf(false) }   // user picked "Subtitles: Off"
     var subQuery by remember { mutableStateOf("") }
     var audioMenu by remember { mutableStateOf(false) }
+    var moreMenu by remember { mutableStateOf(false) }
     var osdbList by remember { mutableStateOf<List<SubtitleRepository.SubResult>?>(null) }
     var osdbApplying by remember { mutableStateOf(false) }
     var osdbError by remember { mutableStateOf<String?>(null) }
@@ -166,16 +218,80 @@ internal fun PlayerScreen(
     val stayFr = remember { FocusRequester() }
     val consumedKeys = remember { mutableSetOf<Key>() }
 
+    // Seek feedback — repeated -10s/+10s presses accumulate ("« -30s") and
+    // show the landing position; clears ~1.4s after the last press.
+    var seekDeltaMs by remember { mutableLongStateOf(0L) }
+    var seekTick by remember { mutableIntStateOf(0) }
+    fun nudgeSeek(back: Boolean) {
+        if (back) { player.seekBack(); seekDeltaMs -= SEEK_STEP_MS }
+        else { player.seekForward(); seekDeltaMs += SEEK_STEP_MS }
+        seekTick++
+    }
+
+    // Branded pre-roll: the studio intro plays over the player while the
+    // stream buffers; content appears once the intro ended (or was skipped)
+    // AND the stream rendered its first frame. "Animations off" skips the
+    // video but keeps the Loading card until the first frame.
+    var streamReady by remember { mutableStateOf(false) }
+    var introDone by remember { mutableStateOf(!com.bruno.tv.data.UiPrefs.animEnabled) }
+    var introSkipped by remember { mutableStateOf(false) }
+    val introVisible = !(introDone || introSkipped) || !streamReady
+
     fun togglePlay() { if (player.isPlaying) player.pause() else player.play() }
     fun showControls() { controlsVisible = true; controlsTick++ }
 
-    // Apply a downloaded .srt mid-playback: rebuild the media item, keep position.
+    // Intro finished or skipped → release the stream's audio/video.
+    LaunchedEffect(introDone, introSkipped) {
+        if (introDone || introSkipped) player.playWhenReady = true
+    }
+    // Never trap the viewer on the intro card: force the reveal if the
+    // stream hasn't produced a frame after 15s (player's own error UI can
+    // take it from there).
+    LaunchedEffect(Unit) {
+        delay(15_000)
+        streamReady = true
+    }
+
+    // Top-right elapsed/left pill flashes 5s on any key press (matches the
+    // launcher overlay widgets), then hides until the next interaction.
+    var pillVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(controlsTick) {
+        pillVisible = controlsTick > 0
+        delay(5_000)
+        pillVisible = false
+    }
+
+    // Seek badge fades ~1.4s after the last seek press.
+    LaunchedEffect(seekTick) {
+        delay(1_400)
+        seekDeltaMs = 0
+    }
+
+    // Apply a .srt/.vtt/.ssa mid-playback: rebuild the media item, keep position.
     fun applySubtitle(f: File) {
+        subsOff = false
+        val raw = runCatching {
+            f.inputStream().use { it.readNBytes(4096) }
+        }.getOrDefault(ByteArray(0))
+        val head = String(raw, Charsets.ISO_8859_1)
+        // ISO-8859-1 catches UTF-8/ASCII subs; a UTF-16 pass covers the rest.
+        val head16 = String(raw, Charsets.UTF_16)
+        if (!head.contains("-->") && !head.contains("[Script Info") &&
+            !head16.contains("-->")
+        ) {
+            throw IllegalArgumentException("not a subtitle file")
+        }
+        val mime = when {
+            head.contains("WEBVTT") -> MimeTypes.TEXT_VTT
+            head.contains("[Script Info") -> MimeTypes.TEXT_SSA
+            else -> MimeTypes.APPLICATION_SUBRIP
+        }
         val item = MediaItem.Builder().setUri(url)
             .setSubtitleConfigurations(
                 listOf(
                     MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(f))
-                        .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                        .setId("srt0")
+                        .setMimeType(mime)
                         .setLanguage("en")
                         .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                         .build()
@@ -187,11 +303,46 @@ internal fun PlayerScreen(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
     }
 
+    // Auto-subs toggle ON → the fetched file attaches itself once it lands.
+    LaunchedEffect(srtFile) { srtFile?.let { applySubtitle(it) } }
+
+    // "From file…" — pick a sideloaded subtitle via the system document UI.
+    val pickSub = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            osdbApplying = true
+            val f = withContext(Dispatchers.IO) {
+                runCatching {
+                    // Saved under the stream key → auto-loads on later plays.
+                    val dest = File(context.filesDir, "subs/${resumeKey.hashCode()}.srt")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { input.copyTo(it) }
+                    }
+                    dest.takeIf { it.length() > 0 }
+                }.getOrNull()
+            }
+            osdbApplying = false
+            if (f != null) {
+                runCatching { applySubtitle(f) }
+                    .onSuccess { subDialog = false }
+                    .onFailure { osdbError = it.message ?: "apply failed" }
+            } else osdbError = "couldn't read that file"
+        }
+    }
+
     LaunchedEffect(player) {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
             override fun onRepeatModeChanged(mode: Int) { repeatMode = mode }
-            override fun onTracksChanged(tracks: Tracks) { tracksTick++ }
+            override fun onTracksChanged(tracks: Tracks) {
+                tracksTick++
+                // Embedded (Xtream) or sideloaded subs: show by default unless
+                // the user explicitly turned subtitles off.
+                if (!subsOff) autoShowText(player, tracks)
+            }
+            override fun onRenderedFirstFrame() { streamReady = true }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) ResumeStore.clear(context, resumeKey)
             }
@@ -207,8 +358,8 @@ internal fun PlayerScreen(
         }
     }
 
-    // Refresh position/live flags twice a second; drives the always-on
-    // elapsed/left pill, the A-B loop, and the sleep timer.
+    // Refresh position/live flags twice a second; drives the seekbar,
+    // the A-B loop, and the sleep timer.
     LaunchedEffect(player) {
         while (true) {
             isLive = player.isCurrentMediaItemLive
@@ -224,8 +375,8 @@ internal fun PlayerScreen(
     }
 
     // Auto-hide while playing; stays up when paused or a menu/dialog is open.
-    LaunchedEffect(controlsVisible, controlsTick, isPlaying, subDialog, audioMenu) {
-        if (controlsVisible && isPlaying && !subDialog && !audioMenu) {
+    LaunchedEffect(controlsVisible, controlsTick, isPlaying, subDialog, audioMenu, moreMenu) {
+        if (controlsVisible && isPlaying && !subDialog && !audioMenu && !moreMenu) {
             delay(7_000)
             controlsVisible = false
         }
@@ -236,17 +387,17 @@ internal fun PlayerScreen(
         delay(120)
         runCatching {
             if (controlsVisible) {
-                (if (isLive) playFr else seekFr).requestFocus()
+                playFr.requestFocus()
             } else {
                 rootFr.requestFocus()
             }
         }
     }
-    LaunchedEffect(subDialog, audioMenu, osdbList != null) {
-        if (!subDialog && !audioMenu) {
-            delay(150)   // dialog closed — hand focus back to the seekbar
+    LaunchedEffect(subDialog, audioMenu, moreMenu, osdbList != null) {
+        if (!subDialog && !audioMenu && !moreMenu) {
+            delay(150)   // dialog closed — hand focus back to play
             runCatching {
-                if (controlsVisible) (if (isLive) playFr else seekFr).requestFocus()
+                if (controlsVisible) playFr.requestFocus()
             }
             return@LaunchedEffect
         }
@@ -290,6 +441,16 @@ internal fun PlayerScreen(
             .focusRequester(rootFr)
             .onPreviewKeyEvent { ev ->
                 val down = ev.type == KeyEventType.KeyDown
+                // Flash the launcher watermark ~5s on any interaction.
+                if (down) com.bruno.tv.util.PlaybackBeacon.pulse(context)
+                // Intro card showing: OK/BACK skips it; everything else is
+                // swallowed so the controls can't pop up under the overlay.
+                if (introVisible && introAnim && !introDone && !introSkipped) {
+                    if (down && (ev.key == Key.Back || ev.key == Key.DirectionCenter ||
+                            ev.key == Key.Enter || ev.key == Key.NumPadEnter)
+                    ) introSkipped = true
+                    return@onPreviewKeyEvent true
+                }
                 // Screen lock: swallow every key; BACK unlocks, anything else
                 // re-shows the "locked" hint.
                 if (locked) {
@@ -305,8 +466,8 @@ internal fun PlayerScreen(
                 when (ev.key) {
                     Key.Back -> {
                         when {
-                            subDialog || audioMenu -> {
-                                subDialog = false; audioMenu = false
+                            subDialog || audioMenu || moreMenu -> {
+                                subDialog = false; audioMenu = false; moreMenu = false
                             }
                             exitDialog -> exitDialog = false
                             controlsVisible -> controlsVisible = false
@@ -337,16 +498,16 @@ internal fun PlayerScreen(
                         showControls(); player.pause(); consumedKeys += ev.key; true
                     }
                     Key.MediaRewind -> {
-                        showControls(); player.seekBack(); consumedKeys += ev.key; true
+                        showControls(); nudgeSeek(true); consumedKeys += ev.key; true
                     }
                     Key.MediaFastForward -> {
-                        showControls(); player.seekForward(); consumedKeys += ev.key; true
+                        showControls(); nudgeSeek(false); consumedKeys += ev.key; true
                     }
                     else -> {
                         if (!controlsVisible && !exitDialog) {
                             when (ev.key) {
-                                Key.DirectionLeft -> { player.seekBack(); showControls() }
-                                Key.DirectionRight -> { player.seekForward(); showControls() }
+                                Key.DirectionLeft -> { nudgeSeek(true); showControls() }
+                                Key.DirectionRight -> { nudgeSeek(false); showControls() }
                                 else -> showControls()
                             }
                             consumedKeys += ev.key
@@ -381,47 +542,59 @@ internal fun PlayerScreen(
             )
         }
 
-        // Top-right corner: Bruno TV wordmark flashes in with a random style,
-        // above the always-on progress pill — "42m elapsed · 1h 26m left".
-        Column(
-            Modifier
-                .align(Alignment.TopEnd)
-                .padding(20.dp),
-            horizontalAlignment = Alignment.End,
-        ) {
-            if (com.bruno.tv.data.UiPrefs.animEnabled && !locked) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.alpha(0.55f),
-                ) {
-                    Text(
-                        "BRUNO", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold,
-                        color = HisaAccent,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        "TV", fontSize = 13.sp, fontWeight = FontWeight.Light,
-                        color = Color.White,
-                    )
+        // Top-right corner: progress pill — "42m elapsed · 1h 26m left".
+        // Flashes on any D-pad press, hides ~5s after the last interaction.
+        if (pillVisible) {
+            Column(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.End,
+            ) {
+                if (!isLive && durMs > 0 && !locked) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${fmtLen(posMs)} elapsed", fontSize = 12.sp, color = Color.White,
+                        )
+                        Text(
+                            "  ·  ${fmtLen(durMs - posMs)} left",
+                            fontSize = 12.sp, color = HisaMuted,
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
             }
-            if (!isLive && durMs > 0 && !locked) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "${fmtLen(posMs)} elapsed", fontSize = 12.sp, color = Color.White,
-                    )
-                    Text(
-                        "  ·  ${fmtLen(durMs - posMs)} left",
-                        fontSize = 12.sp, color = HisaMuted,
-                    )
-                }
+        }
+
+        // Transient seek badge — accumulates repeated presses ("« -30s")
+        // and shows where playback will land.
+        if (seekDeltaMs != 0L && !locked) {
+            Row(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Image(
+                    painterResource(
+                        if (seekDeltaMs < 0) com.bruno.tv.R.drawable.ic_bs_arrow_counterclockwise
+                        else com.bruno.tv.R.drawable.ic_bs_arrow_clockwise,
+                    ), null,
+                    Modifier.size(22.dp), colorFilter = ColorFilter.tint(Color.White),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "${if (seekDeltaMs > 0) "+" else "−"}${kotlin.math.abs(seekDeltaMs) / 1000}s" +
+                        "  ·  ${fmtTime(posMs)}",
+                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+                )
             }
         }
 
@@ -476,8 +649,8 @@ internal fun PlayerScreen(
                                         if (e.type == KeyEventType.KeyDown) {
                                             controlsTick++
                                             when (e.key) {
-                                                Key.DirectionLeft -> player.seekBack()
-                                                Key.DirectionRight -> player.seekForward()
+                                                Key.DirectionLeft -> nudgeSeek(true)
+                                                Key.DirectionRight -> nudgeSeek(false)
                                                 else -> togglePlay()
                                             }
                                         }
@@ -541,58 +714,140 @@ internal fun PlayerScreen(
                     Spacer(Modifier.height(8.dp))
                 }
 
+                // "More" menu — secondary controls live here so the main row
+                // stays lean. Label shows the current value; cycling options
+                // (aspect/repeat/speed/A-B/sleep) keep the menu open.
+                if (moreMenu) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        val items = buildList {
+                            if (!isLive) {
+                                add("Restart" to {
+                                    controlsTick++; player.seekTo(0); moreMenu = false
+                                })
+                                add("Skip to end" to {
+                                    controlsTick++
+                                    if (durMs > 0) player.seekTo(durMs - 1_000)
+                                    moreMenu = false
+                                })
+                            }
+                            add("Aspect ratio · ${aspectName(resizeMode)}" to {
+                                controlsTick++
+                                resizeMode = when (resizeMode) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT ->
+                                        AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL ->
+                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM ->
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH ->
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT
+                                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                }
+                                aspectLabel = aspectName(resizeMode)
+                            })
+                            add(
+                                "Repeat · ${
+                                    when (repeatMode) {
+                                        Player.REPEAT_MODE_ONE -> "One"
+                                        Player.REPEAT_MODE_ALL -> "All"
+                                        else -> "Off"
+                                    }
+                                }" to {
+                                    controlsTick++
+                                    player.repeatMode = when (repeatMode) {
+                                        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
+                                        Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
+                                        else -> Player.REPEAT_MODE_OFF
+                                    }
+                                },
+                            )
+                            add("Speed · x${SPEEDS[speedIdx]}" to {
+                                controlsTick++
+                                speedIdx = (speedIdx + 1) % SPEEDS.size
+                                player.setPlaybackSpeed(SPEEDS[speedIdx])
+                            })
+                            if (!isLive) {
+                                add(
+                                    "A-B repeat · ${
+                                        when { abB >= 0 -> "A-B on"; abA >= 0 -> "Point A set"; else -> "Off" }
+                                    }" to {
+                                        controlsTick++
+                                        when {
+                                            abA < 0 -> abA = player.currentPosition
+                                            abB < 0 -> abB = player.currentPosition
+                                            else -> { abA = -1L; abB = -1L }
+                                        }
+                                    },
+                                )
+                            }
+                            add(
+                                "Sleep timer · ${if (sleepMin > 0) "$sleepMin min" else "Off"}" to {
+                                    controlsTick++
+                                    sleepMin = when (sleepMin) {
+                                        0 -> 15; 15 -> 30; 30 -> 45; 45 -> 60; else -> 0
+                                    }
+                                    sleepAtMs =
+                                        if (sleepMin > 0) System.currentTimeMillis() + sleepMin * 60_000L
+                                        else 0L
+                                },
+                            )
+                            add(
+                                "Auto subs · ${if (autoSubs) "On" else "Off"}" to {
+                                    controlsTick++
+                                    autoSubs = !autoSubs
+                                    com.bruno.tv.data.UiPrefs.autoSubsEnabled = autoSubs
+                                },
+                            )
+                            add("Lock controls" to {
+                                locked = true
+                                subDialog = false; audioMenu = false; moreMenu = false
+                                controlsVisible = false
+                            })
+                        }
+                        TrackMenu(
+                            title = "More",
+                            options = items.map { it.first },
+                            offOption = false,
+                            firstFr = menuFr,
+                            onPick = { i -> items[i].second() },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 ) {
+                    // Left group — seek + subtitles.
                     if (!isLive) {
-                        CtrlBtn(com.bruno.tv.R.drawable.ic_bs_skip_start_fill, "Restart") {
-                            controlsTick++; player.seekTo(0)
-                        }
                         CtrlBtn(
                             com.bruno.tv.R.drawable.ic_bs_arrow_counterclockwise,
-                            "Back 10s", badge = "10",
+                            "Back 30s", badge = "30",
                         ) { controlsTick++; player.seekBack() }
+                        CtrlBtn(
+                            com.bruno.tv.R.drawable.ic_bs_arrow_clockwise,
+                            "Forward 30s", badge = "30",
+                        ) { controlsTick++; player.seekForward() }
                     }
+                    CtrlBtn(com.bruno.tv.R.drawable.ic_bs_badge_cc_fill, "Subtitles") {
+                        controlsTick++; audioMenu = false; moreMenu = false
+                        subQuery = subtitleQuery.ifBlank { title }
+                        subDialog = true
+                    }
+
+                    // Center — Play/Pause, the default-focused control.
                     CtrlBtn(
                         if (isPlaying) com.bruno.tv.R.drawable.ic_bs_pause_fill
                         else com.bruno.tv.R.drawable.ic_bs_play_fill,
                         if (isPlaying) "Pause" else "Play", big = true, fr = playFr,
                     ) { controlsTick++; togglePlay() }
-                    if (!isLive) {
-                        CtrlBtn(
-                            com.bruno.tv.R.drawable.ic_bs_arrow_clockwise,
-                            "Forward 10s", badge = "10",
-                        ) { controlsTick++; player.seekForward() }
-                        CtrlBtn(com.bruno.tv.R.drawable.ic_bs_skip_end_fill, "End") {
-                            controlsTick++; if (durMs > 0) player.seekTo(durMs - 1_000)
-                        }
-                    }
-                    CtrlBtn(
-                        com.bruno.tv.R.drawable.ic_bs_aspect_ratio_fill, "Aspect ratio",
-                    ) {
-                        controlsTick++
-                        resizeMode = when (resizeMode) {
-                            AspectRatioFrameLayout.RESIZE_MODE_FIT ->
-                                AspectRatioFrameLayout.RESIZE_MODE_FILL
-                            AspectRatioFrameLayout.RESIZE_MODE_FILL ->
-                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM ->
-                                AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
-                            AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH ->
-                                AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT
-                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        }
-                        aspectLabel = aspectName(resizeMode)
-                    }
-                    CtrlBtn(com.bruno.tv.R.drawable.ic_bs_badge_cc_fill, "Subtitles") {
-                        controlsTick++; audioMenu = false
-                        subQuery = subtitleQuery.ifBlank { title }
-                        subDialog = true
-                    }
-                    CtrlBtn(com.bruno.tv.R.drawable.ic_bs_sliders, "Audio tracks") {
-                        controlsTick++; subDialog = false; audioMenu = !audioMenu
+
+                    // Right group — audio + everything else.
+                    CtrlBtn(com.bruno.tv.R.drawable.ic_bs_music_note_beamed, "Audio tracks") {
+                        controlsTick++; subDialog = false; moreMenu = false
+                        audioMenu = !audioMenu
                     }
                     CtrlBtn(
                         if (muted) com.bruno.tv.R.drawable.ic_bs_volume_mute_fill
@@ -604,56 +859,11 @@ internal fun PlayerScreen(
                         player.volume = if (muted) 0f else 1f
                     }
                     CtrlBtn(
-                        com.bruno.tv.R.drawable.ic_bs_arrow_repeat, "Repeat",
-                        active = repeatMode != Player.REPEAT_MODE_OFF,
-                        badge = if (repeatMode == Player.REPEAT_MODE_ONE) "1" else null,
+                        com.bruno.tv.R.drawable.ic_bs_three_dots, "More",
+                        active = moreMenu,
                     ) {
-                        controlsTick++
-                        player.repeatMode = when (repeatMode) {
-                            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
-                            Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
-                            else -> Player.REPEAT_MODE_OFF
-                        }
-                    }
-                    // MX-style extras — same single row.
-                    CtrlBtn(
-                        com.bruno.tv.R.drawable.ic_bs_speedometer2, "Playback speed",
-                        badge = "x${SPEEDS[speedIdx]}", active = speedIdx != 1,
-                    ) {
-                        controlsTick++
-                        speedIdx = (speedIdx + 1) % SPEEDS.size
-                        player.setPlaybackSpeed(SPEEDS[speedIdx])
-                    }
-                    if (!isLive) {
-                        CtrlBtn(
-                            com.bruno.tv.R.drawable.ic_bs_arrow_left_right, "A-B repeat",
-                            badge = when { abB >= 0 -> "AB"; abA >= 0 -> "A"; else -> null },
-                            active = abA >= 0,
-                        ) {
-                            controlsTick++
-                            when {
-                                abA < 0 -> abA = player.currentPosition
-                                abB < 0 -> abB = player.currentPosition
-                                else -> { abA = -1L; abB = -1L }
-                            }
-                        }
-                    }
-                    CtrlBtn(
-                        com.bruno.tv.R.drawable.ic_bs_moon_stars_fill, "Sleep timer",
-                        badge = if (sleepMin > 0) "$sleepMin" else null,
-                        active = sleepMin > 0,
-                    ) {
-                        controlsTick++
-                        sleepMin = when (sleepMin) {
-                            0 -> 15; 15 -> 30; 30 -> 45; 45 -> 60; else -> 0
-                        }
-                        sleepAtMs =
-                            if (sleepMin > 0) System.currentTimeMillis() + sleepMin * 60_000L
-                            else 0L
-                    }
-                    CtrlBtn(com.bruno.tv.R.drawable.ic_bs_lock_fill, "Lock controls") {
-                        locked = true
-                        subDialog = false; audioMenu = false; controlsVisible = false
+                        controlsTick++; subDialog = false; audioMenu = false
+                        moreMenu = !moreMenu
                     }
                 }
             }
@@ -725,29 +935,58 @@ internal fun PlayerScreen(
             }
         }
 
-        // OpenSubtitles picker — matches for this movie; pick one to download + apply.
+        // Subtitle picker — built-in (embedded) tracks first, then
+        // OpenSubtitles matches to download + apply.
         if (subDialog) {
+            val builtInTracks = collectTracks(player, C.TRACK_TYPE_TEXT)
             SubtitleDialog(
                 query = subQuery,
                 onQueryChange = { subQuery = it },
                 list = osdbList,
+                builtIn = builtInTracks.map { it.label },
                 applying = osdbApplying,
                 error = osdbError,
                 quota = osdbQuota,
                 fr = menuFr,
                 onOff = {
+                    subsOff = true
                     selectSubtitle(player, emptyList(), -1)
                     subDialog = false
+                },
+                onBuiltIn = { i ->
+                    subsOff = false
+                    selectSubtitle(player, builtInTracks, i)
+                    subDialog = false
+                },
+                onFromFile = { pickSub.launch(arrayOf("*/*")) },
+                onFromNas = {
+                    if (NasStore.configured()) nasPick = true
+                    else osdbError = "NAS not configured — set it in Settings"
                 },
                 onPick = { r ->
                     osdbApplying = true
                     osdbError = null
                     scope.launch {
                         val file = withContext(Dispatchers.IO) {
+                            val f = File(context.filesDir, "subs/osdb_${r.fileId}.srt")
+                            // Cached from an earlier pick — reuse, save quota.
+                            if (f.isFile && f.length() > 0) return@withContext f
                             val link = SubtitleRepository.linkForFile(r.fileId)
                                 ?: return@withContext null
-                            val f = File(context.filesDir, "subs/osdb_${r.fileId}.srt")
                             if (SubtitleRepository.downloadSrt(link, f)) f else null
+                        }
+                        // Mirror downloads into the NAS subs folder — best effort.
+                        if (file != null && NasStore.configured()) {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    NasStore.saveSub(
+                                        r.release.ifBlank { r.fileName }
+                                            .ifBlank { file.name }
+                                            .let { if (it.contains('.')) it else "$it.srt" },
+                                        file.readBytes(),
+                                    )
+                                }
+                            }
                         }
                         osdbApplying = false
                         if (file != null) {
@@ -762,6 +1001,64 @@ internal fun PlayerScreen(
                 onClose = { subDialog = false },
             )
         }
+
+        // NAS subtitle browser — pick a file on the share → copy → apply.
+        if (nasPick) {
+            NasPickDialog(
+                onPick = { entry ->
+                    nasPick = false
+                    osdbApplying = true
+                    scope.launch {
+                        val f = File(context.filesDir, "subs/${resumeKey.hashCode()}.srt")
+                        val ok = withContext(Dispatchers.IO) {
+                            NasStore.copyToLocal(entry.relPath, f)
+                        }
+                        osdbApplying = false
+                        if (ok) {
+                            runCatching { applySubtitle(f) }
+                                .onSuccess { subDialog = false }
+                                .onFailure { osdbError = it.message ?: "apply failed" }
+                        } else {
+                            osdbError = NasStore.lastError ?: "couldn't copy from NAS"
+                        }
+                    }
+                },
+                onClose = { nasPick = false },
+            )
+        }
+
+        // Branded pre-roll — the studio intro plays over the player while the
+        // stream buffers; content reveals once the intro ended (or was
+        // skipped) AND the stream rendered a frame. If the intro finishes
+        // first, its last frame stays up with a Loading hint. With
+        // "animations off" the video is skipped but the Loading card stays.
+        if (introVisible) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                if (introAnim && !introDone && !introSkipped) {
+                    IntroVideo(
+                        onEnd = { introDone = true },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            android.widget.ImageView(ctx).apply {
+                                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                                setImageResource(com.bruno.tv.R.drawable.bruno_intro)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Text(
+                        "Loading…", fontSize = 16.sp,
+                        color = Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 60.dp),
+                    )
+                }
+            }
+        }
     }
 
     // Keep the screen awake the whole time the player is on screen (no daydream).
@@ -769,6 +1066,12 @@ internal fun PlayerScreen(
         val window = (context as? Activity)?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    // Tell the launcher overlay Bruno TV is playing (internal player).
+    DisposableEffect(Unit) {
+        com.bruno.tv.util.PlaybackBeacon.setInternal(context, true)
+        onDispose { com.bruno.tv.util.PlaybackBeacon.setInternal(context, false) }
     }
 
     DisposableEffect(Unit) {
@@ -803,9 +1106,9 @@ private fun CtrlBtn(
         Button(
             onClick = onClick,
             colors = ButtonDefaults.colors(
-                containerColor = if (active) HisaAccent else Color.White.copy(alpha = 0.14f),
+                containerColor = if (active) HisaFocus else Color.White.copy(alpha = 0.14f),
                 contentColor = Color.White,
-                focusedContainerColor = Color.White,
+                focusedContainerColor = HisaFocus,
                 focusedContentColor = Color.Black,
             ),
             modifier = modifier
@@ -873,18 +1176,63 @@ private class MenuTrack(val group: Tracks.Group, val trackIndex: Int, val label:
 private fun collectTracks(player: Player, type: Int): List<MenuTrack> =
     player.currentTracks.groups.filter { it.type == type }.flatMap { g ->
         (0 until g.length).map { i ->
-            val f = g.getTrackFormat(i)
-            MenuTrack(
-                g, i,
-                f.label ?: f.language?.uppercase() ?: "Track ${i + 1}",
-            )
+            MenuTrack(g, i, trackLabel(g.getTrackFormat(i), i))
         }
     }
+
+/** ISO-639-2 (3-letter) names — Locale covers the rest. */
+private val ISO3_LANGS = mapOf(
+    "eng" to "English", "hin" to "Hindi", "tel" to "Telugu", "tam" to "Tamil",
+    "mal" to "Malayalam", "kan" to "Kannada", "ben" to "Bengali", "pan" to "Punjabi",
+    "mar" to "Marathi", "guj" to "Gujarati", "urd" to "Urdu", "spa" to "Spanish",
+    "fre" to "French", "fra" to "French", "ger" to "German", "deu" to "German",
+    "ita" to "Italian", "por" to "Portuguese", "rus" to "Russian", "jpn" to "Japanese",
+    "kor" to "Korean", "chi" to "Chinese", "zho" to "Chinese", "ara" to "Arabic",
+    "tur" to "Turkish", "tha" to "Thai", "vie" to "Vietnamese", "ind" to "Indonesian",
+    "nep" to "Nepali", "ori" to "Odia", "asm" to "Assamese", "bho" to "Bhojpuri",
+)
+
+/** "tel"/"te"/"und" → "Telugu"/"Telugu"/null via ISO map + Locale. */
+internal fun langDisplay(code: String?): String? =
+    code?.lowercase()?.takeIf { it != "und" && it.isNotBlank() }?.let { c ->
+        ISO3_LANGS[c] ?: runCatching { java.util.Locale(c).displayLanguage }
+            .getOrNull()?.takeIf { it.isNotBlank() && !it.equals(code, true) }
+    }
+
+/** "English", "Telugu · Commentary" — language name plus a meaningful label. */
+internal fun trackLabel(f: Format, i: Int): String {
+    val base = langDisplay(f.language) ?: f.label
+        ?: f.language?.uppercase() ?: "Track ${i + 1}"
+    return if (f.label != null && !f.label.equals(base, true) &&
+        !f.label.equals(f.language, true)
+    ) "$base · ${f.label}" else base
+}
 
 private fun selectAudio(player: Player, opts: List<MenuTrack>, i: Int) {
     val t = opts.getOrNull(i) ?: return
     player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
         .setOverrideForType(TrackSelectionOverride(t.group.mediaTrackGroup, t.trackIndex))
+        .build()
+}
+
+/**
+ * Auto-selects a text track when the stream exposes one — prefers a group
+ * carrying a DEFAULT-flagged track (sideloaded .srt), else the first group.
+ * No-op when a text track is already selected or none exists.
+ */
+private fun autoShowText(player: Player, tracks: Tracks) {
+    val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+    if (textGroups.isEmpty() || textGroups.any { it.isSelected }) return
+    val g = textGroups.firstOrNull { grp ->
+        (0 until grp.length).any {
+            grp.getTrackFormat(it).selectionFlags and C.SELECTION_FLAG_DEFAULT != 0
+        }
+    } ?: textGroups.first()
+    val idx = (0 until g.length).indexOfFirst { g.isTrackSupported(it) }
+    if (idx < 0) return
+    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, idx))
         .build()
 }
 
@@ -933,7 +1281,7 @@ private fun TrackMenu(
                     .clip(RoundedCornerShape(8.dp))
                     .then(if (i == 0) Modifier.focusRequester(firstFr) else Modifier)
                     .onFocusChanged { f = it.isFocused }
-                    .background(if (f) HisaAccent else Color.Transparent)
+                    .background(if (f) HisaFocus else Color.Transparent)
                     .clickable { onPick(i) }
                     .focusable()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -951,11 +1299,15 @@ private fun SubtitleDialog(
     query: String,
     onQueryChange: (String) -> Unit,
     list: List<SubtitleRepository.SubResult>?,
+    builtIn: List<String>,
     applying: Boolean,
     error: String?,
     quota: SubtitleRepository.Quota?,
     fr: FocusRequester,
     onOff: () -> Unit,
+    onBuiltIn: (Int) -> Unit,
+    onFromFile: () -> Unit,
+    onFromNas: () -> Unit,
     onPick: (SubtitleRepository.SubResult) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -995,10 +1347,43 @@ private fun SubtitleDialog(
 
             SubRow(
                 "Subtitles: Off", meta = null,
-                fr = if (list.isNullOrEmpty()) fr else null,
+                fr = if (list.isNullOrEmpty() && builtIn.isEmpty()) fr else null,
                 onClick = onOff,
             )
+            SubRow(
+                "From file…", meta = "pick a downloaded .srt / .vtt / .ass",
+                fr = null,
+                onClick = onFromFile,
+            )
+            SubRow(
+                "From NAS…",
+                meta = if (com.bruno.tv.data.NasStore.configured())
+                    "browse \\\\${com.bruno.tv.data.NasStore.host}\\${com.bruno.tv.data.NasStore.share}"
+                else "network share — not configured",
+                fr = null,
+                onClick = onFromNas,
+            )
             Spacer(Modifier.height(10.dp))
+
+            if (builtIn.isNotEmpty()) {
+                Text(
+                    "Built-in", fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold, color = HisaMuted,
+                )
+                Spacer(Modifier.height(4.dp))
+                builtIn.forEachIndexed { i, label ->
+                    SubRow(
+                        label = label, meta = "from stream",
+                        fr = if (i == 0) fr else null,
+                    ) { onBuiltIn(i) }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "OpenSubtitles", fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold, color = HisaMuted,
+                )
+                Spacer(Modifier.height(4.dp))
+            }
 
             when {
                 applying -> Text(
@@ -1024,7 +1409,7 @@ private fun SubtitleDialog(
                                 append("en · ${r.downloads} downloads")
                                 if (r.hearingImpaired) append(" · SDH")
                             },
-                            fr = if (r == list.first()) fr else null,
+                            fr = if (r == list.first() && builtIn.isEmpty()) fr else null,
                         ) { onPick(r) }
                     }
                 }
@@ -1064,7 +1449,7 @@ private fun SubRow(
             .clip(RoundedCornerShape(8.dp))
             .then(if (fr != null) Modifier.focusRequester(fr) else Modifier)
             .onFocusChanged { f = it.isFocused }
-            .background(if (f) HisaAccent else Color.White.copy(alpha = 0.06f))
+            .background(if (f) HisaFocus else Color.White.copy(alpha = 0.06f))
             .clickable { onClick() }
             .focusable()
             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -1086,6 +1471,9 @@ private fun SubRow(
 }
 
 private val SPEEDS = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+/** D-pad seek step — LEFT/RIGHT jumps 30s each way. */
+private const val SEEK_STEP_MS = 30_000L
 
 private fun aspectName(mode: Int) = when (mode) {
     AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Fill"

@@ -58,11 +58,17 @@ object SubtitleRepository {
             .putString("pass", pass.trim())
             .apply()
         token = null
+        ProfileSync.prefsChanged(
+            "bruno_osdb_" + (ProfileStore.activeId.value ?: "default"),
+        )
     }
 
     fun resetOsdb() {
         osdbPrefs().edit().clear().apply()
         token = null
+        ProfileSync.prefsChanged(
+            "bruno_osdb_" + (ProfileStore.activeId.value ?: "default"),
+        )
     }
 
     /** Called by ProfileStore.setActive — the new profile's own creds take over. */
@@ -114,7 +120,7 @@ object SubtitleRepository {
                 val year = Regex("(19|20)\\d{2}").find(name)?.value
                 val title = name.replace(Regex("\\s*\\(.*?\\)\\s*"), " ").trim().lowercase()
                 var url = "$BASE/subtitles?query=${URLEncoder.encode(title, "UTF-8")}" +
-                    "&languages=en&order_by=download_count&order_direction=desc"
+                    "&languages=" + UiPrefs.subLang + "&order_by=download_count&order_direction=desc"
                 if (year != null) url += "&year=$year"
                 parseSubResults(get(url, t)).take(limit)
             }.getOrDefault(emptyList())
@@ -239,7 +245,7 @@ object SubtitleRepository {
         // API 301-redirects to a lowercase query — send it lowercase directly.
         val title = name.replace(Regex("\\s*\\(.*?\\)\\s*"), " ").trim().lowercase()
         var url = "$BASE/subtitles?query=${URLEncoder.encode(title, "UTF-8")}" +
-            "&languages=en&order_by=download_count&order_direction=desc"
+            "&languages=" + UiPrefs.subLang + "&order_by=download_count&order_direction=desc"
         if (year != null) url += "&year=$year"
         val conn = get(url, token)
         return readJson(conn) { r ->
@@ -304,7 +310,7 @@ object SubtitleRepository {
             readTimeout = 15_000
             setRequestProperty("Api-Key", osdbApiKey())
             setRequestProperty("Authorization", "Bearer $token")
-            setRequestProperty("User-Agent", "AaryaTvLauncher v1")
+            setRequestProperty("User-Agent", "BrunoTv v1")
         }
 
     private fun post(url: String, body: String, token: String? = null): HttpURLConnection =
@@ -315,7 +321,7 @@ object SubtitleRepository {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Api-Key", osdbApiKey())
-            setRequestProperty("User-Agent", "AaryaTvLauncher v1")
+            setRequestProperty("User-Agent", "BrunoTv v1")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             OutputStreamWriter(outputStream).use { it.write(body) }
         }
@@ -328,11 +334,20 @@ object SubtitleRepository {
             conn.readTimeout = 20_000
             conn.instanceFollowRedirects = true
             dest.parentFile?.mkdirs()
-            conn.inputStream.use { input ->
-                dest.outputStream().use { input.copyTo(it) }
-            }
+            var bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
-            dest.length() > 0
+            // Some links come back gzipped — decompress transparently.
+            if (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
+                bytes = java.util.zip.GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+            }
+            // Reject HTML error pages / empty payloads — a real srt/vtt has "-->".
+            val head = String(bytes, 0, minOf(bytes.size, 65_536), Charsets.ISO_8859_1)
+            if (!head.contains("-->")) {
+                lastError = "not a subtitle file"
+                return@runCatching false
+            }
+            dest.writeBytes(bytes)
+            true
         }.onFailure {
             Log.w("TVLauncher", "srt download failed", it)
             lastError = it.message ?: "srt download failed"

@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,14 +40,17 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,6 +77,9 @@ internal sealed class Screen {
     data object Search : Screen()
     data object Settings : Screen()
     data object Profiles : Screen()
+    data object Resume : Screen()
+    data object Favorites : Screen()
+    data object Nas : Screen()
     data class Category(val kind: String, val id: String, val name: String) : Screen()
     data class Detail(val item: Any) : Screen()
     data class Player(
@@ -125,33 +133,61 @@ fun HisaApp() {
     // round-trips and only recomputes when the query actually changes.
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<Any>>(emptyList()) }
+    var searchCatResults by remember {
+        mutableStateOf<List<com.bruno.tv.data.XtreamRepository.CategoryHit>>(emptyList())
+    }
     androidx.compose.runtime.LaunchedEffect(searchQuery) {
         searchResults = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            for (k in listOf("vod", "series", "live")) {
+                runCatching { com.bruno.tv.data.XtreamRepository.ensureCategories(k) }
+            }
+            searchCatResults = com.bruno.tv.data.XtreamRepository.searchCategories(searchQuery)
             com.bruno.tv.data.XtreamRepository.search(searchQuery).take(120)
         }
     }
     val railScroll = androidx.compose.foundation.rememberScrollState()
-    // Remembers the clicked item per screen so focus restores on Back.
-    val lastFocus = remember { androidx.compose.runtime.mutableStateMapOf<String, String>() }
+    // Remembers the focused item per screen so focus restores on Back and on
+    // rail→panel DPAD-right. Plain map (not state) — updated on every focus
+    // move; readers only need it when composing/transferring focus.
+    val lastFocus = remember { mutableMapOf<String, String>() }
+    // Bumped when DPAD-right is pressed in the rail — content panels focus
+    // their last-focused (or first) card.
+    var panelNonce by remember { mutableIntStateOf(0) }
     fun routeKey(s: Screen): String = when (s) {
         is Screen.Home -> "home"
         is Screen.Movies -> "vod"
         is Screen.Series -> "series"
         is Screen.Live -> "live"
         is Screen.Category -> "cat:${s.kind}:${s.id}"
+        is Screen.Resume -> "resume"
+        is Screen.Favorites -> "favs"
+        is Screen.Nas -> "nas"
         is Screen.Search -> "search"
         else -> ""
     }
     fun markFocus(item: Any) {
         val r = routeKey(stack.last())
         if (r.isNotEmpty()) lastFocus[r] = itemKey(item)
+        // Any card gaining focus consumes the rail->panel transfer nonce, so a
+        // stale bump can't re-grab focus when the grid later recomposes.
+        panelNonce = 0
     }
     // Sidebar categories — computed once per section kind and held for the
     // whole session, so leaving/returning to the rail never reloads them.
     val railCatCache = remember {
         androidx.compose.runtime.mutableStateMapOf<String, List<Pair<String, String>>>()
     }
-    val railKind = kindFor(screen)
+    val screenKind = kindFor(screen)
+    // Library screens (Continue/Favorites) have no kind — the rail keeps the
+    // last-browsed section's categories instead of collapsing.
+    var lastContentKind by remember { mutableStateOf<String?>(null) }
+    val railKind = screenKind ?: lastContentKind
+    androidx.compose.runtime.LaunchedEffect(screenKind) {
+        if (screenKind != null) lastContentKind = screenKind
+    }
+    // Right-side bar searches items of the current section.
+    var itemQuery by remember(railKind) { mutableStateOf("") }
+    var itemFieldFocused by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(railKind) {
         val k = railKind ?: return@LaunchedEffect
         if (railCatCache[k].isNullOrEmpty()) {
@@ -162,6 +198,22 @@ fun HisaApp() {
     // so revisiting a list never re-filters the catalog.
     val catItemCache = remember {
         androidx.compose.runtime.mutableStateMapOf<String, List<Any>>()
+    }
+    // Profile switch invalidates every session cache — otherwise the rail
+    // categories, category pages and search keep serving the previous
+    // profile's catalog. Also lands the new profile back on Home.
+    val activeProfileId = com.bruno.tv.data.ProfileStore.activeId.value
+    androidx.compose.runtime.LaunchedEffect(activeProfileId) {
+        railCatCache.clear()
+        catItemCache.clear()
+        searchQuery = ""
+        searchResults = emptyList()
+        searchCatResults = emptyList()
+        itemQuery = ""
+        lastFocus.clear()
+        if (stack.size > 1 || stack.firstOrNull() !is Screen.Home) {
+            stack = listOf(Screen.Home)
+        }
     }
     val catScr = screen as? Screen.Category
     androidx.compose.runtime.LaunchedEffect(catScr?.let { "${it.kind}:${it.id}" }) {
@@ -207,10 +259,37 @@ fun HisaApp() {
             // Sidebar is hidden on Home, Search, Settings/Profiles drawers and Detail.
             val showRail = screen !is Screen.Home &&
                 screen !is Screen.Search && screen !is Screen.Detail &&
-                screen !is Screen.Settings && screen !is Screen.Profiles
+                screen !is Screen.Settings && screen !is Screen.Profiles &&
+                screen !is Screen.Nas
             Box(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().padding(start = if (showRail) 230.dp else 0.dp)) {
-                    when (screen) {
+                    // Detail pushed over a section still reports the item's kind —
+                    // suppress the bar+overlay there so Detail renders.
+                    val searchKind = screenKind.takeIf { screen !is Screen.Detail }
+                    Column(Modifier.fillMaxSize()) {
+                    // Right-side search bar — items of the current section.
+                    if (searchKind != null) {
+                        ItemSearchBar(
+                            itemQuery, { itemQuery = it },
+                            onFocusChange = { itemFieldFocused = it },
+                            onDown = { itemFieldFocused = false; panelNonce++ },
+                            hint = "Search " + when (searchKind) {
+                                "vod" -> "movies"; "series" -> "series"
+                                else -> "channels"
+                            } + "…",
+                        )
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (searchKind != null && itemQuery.trim().length >= 2) {
+                        KindSearchScreen(
+                            searchKind, itemQuery.trim(),
+                            onDetail = { markFocus(it); push(Screen.Detail(it)) },
+                            onPlayLive = { markFocus(it); push(playScreenForLive(it)) },
+                            onFocused = { markFocus(it) },
+                            restoreKey = if (itemFieldFocused) null else lastFocus[routeKey(screen)],
+                            focusNonce = if (itemFieldFocused) 0 else panelNonce,
+                        )
+                    } else when (screen) {
                         // Drawers overlay Home — it stays composed underneath.
                         is Screen.Home, is Screen.Settings, is Screen.Profiles -> HomeScreen(
                             onDetail = { markFocus(it); push(Screen.Detail(it)) },
@@ -227,30 +306,66 @@ fun HisaApp() {
                         )
                         is Screen.Movies -> MoviesScreen(
                             onDetail = { markFocus(it); push(Screen.Detail(it)) },
+                            onFocused = { markFocus(it) },
                             restoreKey = lastFocus["vod"],
+                            focusNonce = panelNonce,
                         )
                         is Screen.Series -> SeriesScreen(
                             onDetail = { markFocus(it); push(Screen.Detail(it)) },
+                            onFocused = { markFocus(it) },
                             restoreKey = lastFocus["series"],
+                            focusNonce = panelNonce,
                         )
                         is Screen.Live -> LiveScreen(
                             onPlay = { markFocus(it); push(playScreenForLive(it)) },
+                            onFocused = { markFocus(it) },
                             restoreKey = lastFocus["live"],
+                            focusNonce = panelNonce,
+                        )
+                        is Screen.Resume -> ContinueWatchingScreen(
+                            onPlay = { url, key, title ->
+                                push(Screen.Player(url, key, title, title, com.bruno.tv.data.ResumeStore.icons[key] ?: ""))
+                            },
+                            onFocused = { markFocus(it) },
+                            restoreKey = lastFocus["resume"],
+                            focusNonce = panelNonce,
+                        )
+                        is Screen.Favorites -> FavoritesScreen(
+                            onDetail = { markFocus(it); push(Screen.Detail(it)) },
+                            onPlayLive = { markFocus(it); push(playScreenForLive(it)) },
+                            onFocused = { markFocus(it) },
+                            restoreKey = lastFocus["favs"],
+                            focusNonce = panelNonce,
                         )
                         is Screen.Category -> CategoryScreen(
                             screen.kind, screen.id, screen.name,
                             items = catItemCache["${screen.kind}:${screen.id}"],
                             onDetail = { markFocus(it); push(Screen.Detail(it)) },
                             onPlayLive = { markFocus(it); push(playScreenForLive(it)) },
+                            onFocused = { markFocus(it) },
                             restoreKey = lastFocus[routeKey(screen)],
+                            focusNonce = panelNonce,
                         )
                         is Screen.Search -> SearchScreen(
                             query = searchQuery,
                             onQueryChange = { searchQuery = it },
                             results = searchResults,
+                            categories = searchCatResults,
+                            onCategory = { h -> push(Screen.Category(h.kind, h.id, h.name)) },
                             onDetail = { markFocus(it); push(Screen.Detail(it)) },
                             onPlayLive = { markFocus(it); push(playScreenForLive(it)) },
                             restoreKey = lastFocus["search"],
+                        )
+                        is Screen.Nas -> NasScreen(
+                            onPlayFile = { e ->
+                                push(
+                                    Screen.Player(
+                                        com.bruno.tv.data.NasStore.smbUrl(e.relPath),
+                                        com.bruno.tv.data.ProfileStore.scope("nas:${e.relPath}"),
+                                        e.name.substringBeforeLast('.'), e.name,
+                                    )
+                                )
+                            },
                         )
                         is Screen.Detail -> DetailScreen(
                             item = screen.item,
@@ -267,15 +382,19 @@ fun HisaApp() {
                     if (screen is Screen.Profiles) {
                         ProfileDrawer(onClose = { pop() })
                     }
+                    }
+                    }
                 }
                 if (showRail) {
                     Sidebar(
                         current = screen,
+                        railKind = railKind,
                         categories = railKind?.let { railCatCache[it].orEmpty() } ?: emptyList(),
                         activeCategoryId = stack.filterIsInstance<Screen.Category>().lastOrNull()?.id,
                         railScroll = railScroll,
                         onSelect = { stack = listOf(it) },
                         onCategory = { kind, id, name -> push(Screen.Category(kind, id, name)) },
+                        onRight = { panelNonce++ },
                     ) {
                         (context as? Activity)?.finish()
                     }
@@ -312,7 +431,7 @@ fun HisaApp() {
                             colors = ButtonDefaults.colors(
                                 containerColor = Color.White.copy(alpha = 0.16f),
                                 contentColor = Color.White,
-                                focusedContainerColor = Color.White,
+                                focusedContainerColor = HisaFocus,
                                 focusedContentColor = Color.Black,
                             ),
                         ) { Text("Stay", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
@@ -321,7 +440,7 @@ fun HisaApp() {
                             onClick = { (context as? Activity)?.finish() },
                             colors = ButtonDefaults.colors(
                                 containerColor = HisaAccent,
-                                focusedContainerColor = HisaAccent,
+                                focusedContainerColor = HisaFocus,
                                 focusedContentColor = Color.White,
                             ),
                         ) { Text("Exit", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
@@ -395,14 +514,16 @@ private suspend fun categoryItems(kind: String, id: String): List<Any> =
 @Composable
 private fun Sidebar(
     current: Screen,
+    railKind: String?,
     categories: List<Pair<String, String>>,
     activeCategoryId: String?,
     railScroll: androidx.compose.foundation.ScrollState,
     onSelect: (Screen) -> Unit,
     onCategory: (kind: String, id: String, name: String) -> Unit,
+    onRight: () -> Unit = {},
     onExit: () -> Unit,
 ) {
-    val kind = kindFor(current)
+    val kind = railKind
     // Keep the selected category scrolled into view when returning to the rail.
     val density = androidx.compose.ui.platform.LocalDensity.current
     androidx.compose.runtime.LaunchedEffect(categories, activeCategoryId) {
@@ -449,8 +570,26 @@ private fun Sidebar(
                 .verticalScroll(railScroll),
             horizontalAlignment = Alignment.Start,
         ) {
-            RailItem(NavEntry("⌂", "Home", Screen.Home), current == Screen.Home) {
+            RailItem(NavEntry("⌂", "Home", Screen.Home), current == Screen.Home, onRight = onRight) {
                 onSelect(Screen.Home)
+            }
+            Text(
+                "LIBRARY", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                color = HisaMuted,
+                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
+            )
+            RailItem(NavEntry("▶", "Continue", Screen.Resume), current == Screen.Resume, onRight = onRight) {
+                onSelect(Screen.Resume)
+            }
+            RailItem(NavEntry("★", "Favorites", Screen.Favorites), current == Screen.Favorites, onRight = onRight) {
+                onSelect(Screen.Favorites)
+            }
+            RailItem(
+                NavEntry("✚", "Recently Added", null),
+                activeCategoryId == com.bruno.tv.data.XtreamRepository.RECENT_ID,
+                onRight = onRight,
+            ) {
+                kind?.let { onCategory(it, com.bruno.tv.data.XtreamRepository.RECENT_ID, "Recently Added") }
             }
             // Sub-categories of the section the user is browsing.
             if (kind != null) {
@@ -464,9 +603,10 @@ private fun Sidebar(
                         Modifier.fillMaxWidth().padding(vertical = 18.dp),
                         contentAlignment = Alignment.Center,
                     ) { HisaSpinner(18) }
-                } else categories.forEach { (id, name) ->
-                    val icon = if (id == com.bruno.tv.data.XtreamRepository.RECENT_ID) "★" else "▸"
-                    RailItem(NavEntry(icon, name, null), id == activeCategoryId) {
+                } else categories.filter {
+                    it.first != com.bruno.tv.data.XtreamRepository.RECENT_ID
+                }.forEach { (id, name) ->
+                    RailItem(NavEntry("▸", name, null), id == activeCategoryId, onRight = onRight) {
                         onCategory(kind, id, name)
                     }
                 }
@@ -474,26 +614,39 @@ private fun Sidebar(
         }
         // Exit pinned at the bottom.
         Spacer(Modifier.height(6.dp))
-        RailItem(NavEntry("✕", "Exit", null), false) { onExit() }
+        RailItem(NavEntry("✕", "Exit", null), false, onRight = onRight) { onExit() }
     }
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun RailItem(entry: NavEntry, selected: Boolean, onClick: () -> Unit) {
+private fun RailItem(
+    entry: NavEntry,
+    selected: Boolean,
+    onRight: () -> Unit = {},
+    onClick: () -> Unit,
+) {
     // Icon-only rail: the label floats in a Popup (never clipped by the rail).
     var focused by remember { mutableStateOf(false) }
     Box {
         Button(
             onClick = onClick,
             colors = ButtonDefaults.colors(
-                containerColor = if (selected) HisaAccent.copy(alpha = 0.35f) else Color.Transparent,
+                containerColor = if (selected) HisaFocus.copy(alpha = 0.35f) else Color.Transparent,
                 contentColor = HisaText,
-                focusedContainerColor = HisaAccent,
+                focusedContainerColor = HisaFocus,
                 focusedContentColor = Color.White,
             ),
             modifier = Modifier
                 .fillMaxWidth()
+                // DPAD-right leaves the rail → content panel (last-focused
+                // card, or the first one). Consumed here so focus never
+                // falls on the search bar or a mid-panel card by geometry.
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionRight) {
+                        onRight(); true
+                    } else false
+                }
                 .onFocusChanged { focused = it.isFocused }
                 .padding(horizontal = 6.dp, vertical = 2.dp),
         ) {
@@ -530,6 +683,47 @@ private fun RailItem(entry: NavEntry, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** Right-side item search bar shown atop Movies/Series/Live content. */
+@Composable
+private fun ItemSearchBar(
+    query: String, onQueryChange: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit = {}, onDown: () -> Unit = {}, hint: String,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .padding(start = 40.dp, end = 40.dp, top = 14.dp, bottom = 4.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(HisaTile)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        Text("⌕", fontSize = 15.sp, color = HisaMuted)
+        Spacer(Modifier.width(9.dp))
+        BasicTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            singleLine = true,
+            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+            cursorBrush = SolidColor(HisaAccent),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { onFocusChange(it.isFocused) }
+                // DPAD-DOWN leaves the keyboard and lands on the grid below
+                // (first card, or the last-focused one when there is a match).
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionDown) {
+                        onDown(); true
+                    } else false
+                },
+            decorationBox = { inner ->
+                if (query.isEmpty()) Text(hint, fontSize = 15.sp, color = HisaMuted)
+                inner()
+            },
+        )
+    }
+}
+
 // ---------- shared card ----------
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -538,16 +732,19 @@ internal fun HisaCard(
     title: String,
     iconUrl: String,
     badge: String? = null,
+    badgeColor: Color = HisaAccent,
     topBadge: String? = null,
     progress: Float? = null,
     wide: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onFocused: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(10.dp)
     Card(
         onClick = onClick,
+        onLongClick = onLongClick,
         modifier = modifier
             .size(width = if (wide) 230.dp else 118.dp, height = if (wide) 130.dp else 172.dp)
             .onFocusChanged { if (it.isFocused) onFocused() },
@@ -558,7 +755,7 @@ internal fun HisaCard(
         ),
         scale = CardDefaults.scale(focusedScale = 1.08f),
         border = CardDefaults.border(
-            focusedBorder = Border(BorderStroke(3.dp, HisaAccent), shape = shape),
+            focusedBorder = Border(BorderStroke(3.dp, HisaFocus), shape = shape),
         ),
     ) {
         Box(Modifier.fillMaxSize()) {
@@ -575,7 +772,7 @@ internal fun HisaCard(
                     it, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White,
                     modifier = Modifier
                         .align(Alignment.TopStart).padding(7.dp)
-                        .clip(RoundedCornerShape(5.dp)).background(HisaAccent)
+                        .clip(RoundedCornerShape(5.dp)).background(badgeColor)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }

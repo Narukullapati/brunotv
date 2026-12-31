@@ -22,3 +22,16 @@ Thumbs.db
 
 # Local toolchain (SDK/JDK/Gradle moved inside repo folder)
 tools/
+
+# Local debug/test artifacts (root-level only)
+/tmp/
+/.scratch/
+/*.png
+/*.mp4
+/*.jpg
+/sshot*.png
+/gen_*.py
+/library_screens.kt
+
+# Injected profile/account prefs — contain credentials, never commit
+/bruno_*.xml
